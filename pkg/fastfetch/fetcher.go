@@ -1171,6 +1171,15 @@ func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
 	if !origHF || scheme != "https" || (host != "huggingface.co" && !strings.HasSuffix(host, ".huggingface.co")) {
 		req.Header.Del("Authorization")
 	}
+	// Strip Referer, Cookie, and Proxy-Authorization on cross-host redirects so gateway
+	// redirects (e.g. openface.co/ws/ -> upstream/mirror) never leak origin URLs or
+	// trigger anti-hotlink 403/416 responses (Issue #54).
+	if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil &&
+		!strings.EqualFold(via[len(via)-1].URL.Host, req.URL.Host) {
+		req.Header.Del("Referer")
+		req.Header.Del("Cookie")
+		req.Header.Del("Proxy-Authorization")
+	}
 	return nil
 }
 

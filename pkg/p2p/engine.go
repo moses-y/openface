@@ -999,12 +999,15 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	// When --hf-mirrors is configured, rewrite any direct huggingface.co / hf.co WebSeed
 	// request (including 302 redirects from openface.co/ws/...) straight to the configured
 	// mirror(s) without dialing the unreachable/DNS-poisoned origin (Issue #49). Every byte
-	// remains verified against BEP-52 / SHA-1 piece hashes, and Authorization is stripped.
+	// remains verified against BEP-52 / SHA-1 piece hashes, and Authorization / Referer /
+	// Cookie headers are stripped (Issue #54: mirrors such as hf-mirror.com reject cross-origin
+	// Referer headers from openface.co/ws/ redirects with HTTP 416).
 	if len(rt.hfMirrors) > 0 && fastfetch.IsHFOriginURL(req.URL) && !rt.redirectedToOriginByMirror(req) {
 		mirrorURLs := fastfetch.RewriteHFOriginURLToMirrors(req.URL, rt.hfMirrors)
 		var lastResp *http.Response
 		var lastErr error
 		triedAny := false
+		allUnauthorized := true
 		for _, mRaw := range mirrorURLs {
 			if !isSafePublicWebSeed(mRaw) {
 				continue
@@ -1023,9 +1026,15 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 			clone.URL = mURL
 			clone.Host = mURL.Host
 			clone.Header.Del("Authorization")
+			clone.Header.Del("Proxy-Authorization")
+			clone.Header.Del("Referer")
+			clone.Header.Del("Cookie")
 			resp, err := rt.inner.RoundTrip(clone)
 			if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 400 {
 				return rt.wrapCountingBody(resp, req.URL, mURL), nil
+			}
+			if err != nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+				allUnauthorized = false
 			}
 			lastResp, lastErr = resp, err
 		}
@@ -1036,14 +1045,44 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 				}
 				return nil, lastErr
 			}
+			normalizeAnonymousWebSeedUnauthorized(lastResp, allUnauthorized)
 			return rt.wrapCountingBody(lastResp, req.URL), nil
 		}
 	}
-	resp, err := rt.inner.RoundTrip(req)
+	// Strip Referer on all WebSeed requests (and Authorization / Proxy-Authorization / Cookie
+	// on cross-host redirects) so openface.co/ws/ -> upstream/CDN redirects never leak origin
+	// URLs or trigger anti-hotlink 403/416 responses (Issue #54).
+	outReq := req
+	crossHostRedirect := req.Response != nil && req.Response.Request != nil && req.Response.Request.URL != nil &&
+		!strings.EqualFold(req.Response.Request.URL.Host, req.URL.Host)
+	if req.Header.Get("Referer") != "" ||
+		(crossHostRedirect && (req.Header.Get("Authorization") != "" || req.Header.Get("Proxy-Authorization") != "" || req.Header.Get("Cookie") != "")) {
+		outReq = req.Clone(req.Context())
+		outReq.Header.Del("Referer")
+		if crossHostRedirect {
+			outReq.Header.Del("Authorization")
+			outReq.Header.Del("Proxy-Authorization")
+			outReq.Header.Del("Cookie")
+		}
+	}
+	resp, err := rt.inner.RoundTrip(outReq)
 	if err != nil {
 		return resp, err
 	}
+	normalizeAnonymousWebSeedUnauthorized(resp, outReq.Header.Get("Authorization") == "")
 	return rt.wrapCountingBody(resp, req.URL), nil
+}
+
+// normalizeAnonymousWebSeedUnauthorized maps HTTP 401 Unauthorized on unauthenticated
+// WebSeed fetches (for example Hugging Face repos made private or deleted upstream) to
+// 403 Forbidden so anacrolix/torrent marks the file unavailable on that WebSeed instead of
+// convicting and retrying every 60 seconds indefinitely while P2P peers remain active.
+func normalizeAnonymousWebSeedUnauthorized(resp *http.Response, anonymous bool) {
+	if !anonymous || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		return
+	}
+	resp.StatusCode = http.StatusForbidden
+	resp.Status = "403 Forbidden"
 }
 
 func (rt safeWebSeedRoundTripper) redirectedToOriginByMirror(req *http.Request) bool {

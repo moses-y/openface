@@ -358,6 +358,8 @@ func TestEngineCustomTrackersAppendReplaceAndHFMirrorsPreserveInfoHash(t *testin
 func TestSafeWebSeedRoundTripperRewritesHFOriginAndOpenFaceRedirectsToMirrors(t *testing.T) {
 	var seenHosts []string
 	var mirrorAuth string
+	var mirrorReferer string
+	var mirrorCookie string
 	stubInner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		seenHosts = append(seenHosts, r.URL.Host+r.URL.Path)
 		rec := httptest.NewRecorder()
@@ -373,12 +375,24 @@ func TestSafeWebSeedRoundTripperRewritesHFOriginAndOpenFaceRedirectsToMirrors(t 
 			if auth := r.Header.Get("Authorization"); auth != "" {
 				mirrorAuth = auth
 			}
+			if ref := r.Header.Get("Referer"); ref != "" {
+				mirrorReferer = ref
+			}
+			if cookie := r.Header.Get("Cookie"); cookie != "" {
+				mirrorCookie = cookie
+			}
 			// Simulate mirror 1 503 triggering failover to mirror 2!
 			rec.WriteHeader(http.StatusServiceUnavailable)
 			return rec.Result(), nil
 		case "mirror2.example":
 			if auth := r.Header.Get("Authorization"); auth != "" {
 				mirrorAuth = auth
+			}
+			if ref := r.Header.Get("Referer"); ref != "" {
+				mirrorReferer = ref
+			}
+			if cookie := r.Header.Get("Cookie"); cookie != "" {
+				mirrorCookie = cookie
 			}
 			rec.WriteHeader(http.StatusPartialContent)
 			_, _ = rec.Write([]byte("verified-mirror-chunk"))
@@ -405,6 +419,7 @@ func TestSafeWebSeedRoundTripperRewritesHFOriginAndOpenFaceRedirectsToMirrors(t 
 	}
 	req.Header.Set("Range", "bytes=0-20")
 	req.Header.Set("Authorization", "Bearer hf_DO_NOT_LEAK")
+	req.Header.Set("Cookie", "session=DO_NOT_LEAK")
 	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("WebSeed redirect rewrite failed: %v", err)
@@ -417,6 +432,12 @@ func TestSafeWebSeedRoundTripperRewritesHFOriginAndOpenFaceRedirectsToMirrors(t 
 	}
 	if mirrorAuth != "" {
 		t.Fatalf("SECURITY: Authorization header leaked to untrusted mirror: %q", mirrorAuth)
+	}
+	if mirrorReferer != "" {
+		t.Fatalf("Issue #54: Referer header leaked to rewritten mirror WebSeed: %q", mirrorReferer)
+	}
+	if mirrorCookie != "" {
+		t.Fatalf("SECURITY: Cookie header leaked to untrusted mirror: %q", mirrorCookie)
 	}
 	if wsTracker.BytesForTorrent("Qwen--Qwen2.5-7B@rev1") != int64(len("verified-mirror-chunk")) {
 		t.Fatalf("expected WebSeed byte attribution on rewritten mirror response, got %d", wsTracker.BytesForTorrent("Qwen--Qwen2.5-7B@rev1"))
@@ -433,6 +454,106 @@ func TestSafeWebSeedRoundTripperRewritesHFOriginAndOpenFaceRedirectsToMirrors(t 
 		if seenHosts[i] != wantHosts[i] {
 			t.Fatalf("request chain[%d] = %q, want %q (all=%v)", i, seenHosts[i], wantHosts[i], seenHosts)
 		}
+	}
+}
+
+func TestSafeWebSeedRoundTripperStripsRefererOnDirectRedirectAndNormalizes401(t *testing.T) {
+	// 1. Direct (non-mirror) openface.co/ws/ -> 302 -> huggingface.co -> 302 -> CDN redirect
+	//    must never leak Referer, Cookie, or Authorization across redirect hops (Issue #54).
+	var seen []struct {
+		host, referer, auth, cookie string
+	}
+	rt := safeWebSeedRoundTripper{
+		inner: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seen = append(seen, struct {
+				host, referer, auth, cookie string
+			}{
+				host:    r.URL.Host,
+				referer: r.Header.Get("Referer"),
+				auth:    r.Header.Get("Authorization"),
+				cookie:  r.Header.Get("Cookie"),
+			})
+			rec := httptest.NewRecorder()
+			switch r.URL.Host {
+			case "openface.co":
+				rec.Header().Set("Location", "https://huggingface.co/org/repo/resolve/rev1/model.bin")
+				rec.WriteHeader(http.StatusFound)
+			case "huggingface.co":
+				rec.Header().Set("Location", "https://cas-bridge.xethub.hf.co/blob/abc")
+				rec.WriteHeader(http.StatusFound)
+			case "cas-bridge.xethub.hf.co":
+				rec.WriteHeader(http.StatusPartialContent)
+				_, _ = rec.Write([]byte("ok"))
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		}),
+	}
+	hc := &http.Client{Transport: rt}
+	req, err := http.NewRequest(http.MethodGet, "https://openface.co/ws/model/org/repo/rev1/org--repo@rev1/model.bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Cookie", "sid=secret")
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("direct redirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if len(seen) != 3 {
+		t.Fatalf("expected 3 hops, got %d: %+v", len(seen), seen)
+	}
+	for _, hop := range seen[1:] {
+		if hop.referer != "" || hop.auth != "" || hop.cookie != "" {
+			t.Fatalf("Issue #54: leaked header across WebSeed redirect to %s: %+v", hop.host, hop)
+		}
+	}
+
+	// 2. Anonymous 401 Unauthorized (e.g. deleted/privatized Hugging Face repo) is normalized
+	//    to 403 Forbidden so anacrolix/torrent marks the WebSeed file unavailable instead of
+	//    retrying every 60s forever.
+	rt401 := safeWebSeedRoundTripper{
+		inner: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusUnauthorized)
+			return rec.Result(), nil
+		}),
+	}
+	anonReq, _ := http.NewRequest(http.MethodGet, "https://huggingface.co/org/private/resolve/rev1/README.md", nil)
+	resp401, err := rt401.RoundTrip(anonReq)
+	if err != nil {
+		t.Fatalf("401 roundtrip error: %v", err)
+	}
+	_ = resp401.Body.Close()
+	if resp401.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected anonymous WebSeed 401 to normalize to 403 Forbidden, got %d (%s)", resp401.StatusCode, resp401.Status)
+	}
+
+	// 3. When multiple mirrors are configured and mirror1 returns a transient 503 while
+	//    mirror2 returns 401, do NOT permanently disable the WebSeed (keep 401 so anacrolix
+	//    retries after backoff once mirror1 recovers); only normalize when ALL mirrors return 401.
+	rtMixed := safeWebSeedRoundTripper{
+		hfMirrors: []string{"https://m1.example", "https://m2.example"},
+		inner: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			if r.URL.Host == "m1.example" {
+				rec.WriteHeader(http.StatusServiceUnavailable)
+			} else {
+				rec.WriteHeader(http.StatusUnauthorized)
+			}
+			return rec.Result(), nil
+		}),
+	}
+	mixedReq, _ := http.NewRequest(http.MethodGet, "https://huggingface.co/org/repo/resolve/rev1/model.bin", nil)
+	mixedResp, err := rtMixed.RoundTrip(mixedReq)
+	if err != nil {
+		t.Fatalf("mixed mirror roundtrip error: %v", err)
+	}
+	_ = mixedResp.Body.Close()
+	if mixedResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected mixed 503+401 mirrors to stay transient 401, got %d", mixedResp.StatusCode)
 	}
 }
 

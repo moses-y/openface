@@ -1804,6 +1804,7 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 	}
 
 	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-OpenFace-WebSeed", "bep19-redirect")
 	http.Redirect(w, r, target, http.StatusFound)
 }

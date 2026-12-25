@@ -369,3 +369,45 @@ func TestDownloadNeverContactsHFMirrorsWhenExpectedSHA256Empty(t *testing.T) {
 		t.Fatal("expected origin huggingface.co to be tried")
 	}
 }
+
+func TestSafeCheckRedirectStripsCrossHostRefererAndCookie(t *testing.T) {
+	var seenReferer, seenCookie, seenAuth, seenProxyAuth string
+	client := &http.Client{
+		CheckRedirect: SafeCheckRedirect,
+		Transport: stubRT(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			if r.URL.Host == "openface.co" {
+				rec.Header().Set("Location", "https://hf-mirror.example/org/repo/resolve/rev1/weights.bin")
+				rec.WriteHeader(http.StatusFound)
+				return rec.Result(), nil
+			}
+			if r.URL.Host == "hf-mirror.example" {
+				seenReferer = r.Header.Get("Referer")
+				seenCookie = r.Header.Get("Cookie")
+				seenAuth = r.Header.Get("Authorization")
+				seenProxyAuth = r.Header.Get("Proxy-Authorization")
+				rec.WriteHeader(http.StatusOK)
+				_, _ = rec.Write([]byte("ok"))
+				return rec.Result(), nil
+			}
+			rec.WriteHeader(http.StatusNotFound)
+			return rec.Result(), nil
+		}),
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://openface.co/ws/model/org/repo/rev1/org--repo@rev1/weights.bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Proxy-Authorization", "Basic secret")
+	req.Header.Set("Cookie", "sid=secret")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("redirect request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if seenReferer != "" || seenCookie != "" || seenAuth != "" || seenProxyAuth != "" {
+		t.Fatalf("Issue #54: cross-host redirect leaked headers: referer=%q cookie=%q auth=%q proxyAuth=%q",
+			seenReferer, seenCookie, seenAuth, seenProxyAuth)
+	}
+}
